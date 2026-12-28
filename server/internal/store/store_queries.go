@@ -802,7 +802,7 @@ func (s *Store) CreateJob(j *model.Job) (int64, error) {
 func (s *Store) PendingJobExists(source, comicID string) (bool, error) {
 	var n int
 	err := s.db.QueryRow(
-		`SELECT COUNT(*) FROM jobs WHERE source = ? AND comic_id = ? AND status IN ('pending','running')`,
+		`SELECT COUNT(*) FROM jobs WHERE source = ? AND comic_id = ? AND status IN ('pending','running','paused')`,
 		source, comicID).Scan(&n)
 	return n > 0, err
 }

@@ -278,6 +278,71 @@ func (s *Store) migrate() error {
 			value      TEXT NOT NULL,
 			updated_at INTEGER
 		)`,
+		// ---- 管理端持久化：账号 / 会话 / 审计 / 任务事件 / 断点续传检查点 ----
+		`CREATE TABLE IF NOT EXISTS users (
+			id            INTEGER PRIMARY KEY AUTOINCREMENT,
+			username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+			password_hash TEXT NOT NULL,
+			role          TEXT NOT NULL DEFAULT 'admin',
+			disabled      INTEGER NOT NULL DEFAULT 0,
+			created_at    INTEGER,
+			updated_at    INTEGER,
+			last_login_at INTEGER
+		)`,
+		`CREATE TABLE IF NOT EXISTS sessions (
+			id           TEXT PRIMARY KEY,
+			user_id      INTEGER NOT NULL,
+			token_hash   TEXT NOT NULL UNIQUE,
+			csrf_token   TEXT NOT NULL,
+			ttl_seconds  INTEGER NOT NULL DEFAULT 86400,
+			created_at   INTEGER,
+			last_seen_at INTEGER,
+			expires_at   INTEGER,
+			user_agent   TEXT,
+			ip           TEXT
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)`,
+		`CREATE TABLE IF NOT EXISTS audit_log (
+			id       INTEGER PRIMARY KEY AUTOINCREMENT,
+			at       INTEGER,
+			user_id  INTEGER,
+			username TEXT,
+			ip       TEXT,
+			action   TEXT NOT NULL,
+			target   TEXT,
+			detail   TEXT,
+			status   TEXT
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at)`,
+		`CREATE TABLE IF NOT EXISTS job_events (
+			id      INTEGER PRIMARY KEY AUTOINCREMENT,
+			job_id  INTEGER NOT NULL,
+			at      INTEGER NOT NULL,
+			level   TEXT,
+			kind    TEXT,
+			message TEXT,
+			attempt INTEGER DEFAULT 0
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_job_events_job ON job_events(job_id, id)`,
+		// 页级断点：每张图下载完成后写一行。任务中断/重试/进程重启后
+		// 只补缺失的页，已完成的页直接复用 partials 目录下的文件。
+		`CREATE TABLE IF NOT EXISTS job_pages (
+			job_id        INTEGER NOT NULL,
+			chapter_id    TEXT NOT NULL,
+			page_index    INTEGER NOT NULL,
+			url           TEXT,
+			state         TEXT NOT NULL DEFAULT 'pending',
+			bytes         INTEGER DEFAULT 0,
+			total         INTEGER DEFAULT 0,
+			etag          TEXT,
+			last_modified TEXT,
+			attempts      INTEGER DEFAULT 0,
+			error         TEXT,
+			updated_at    INTEGER,
+			PRIMARY KEY (job_id, chapter_id, page_index)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_job_pages_job ON job_pages(job_id, chapter_id)`,
 	}
 	for _, q := range stmts {
 		if _, err := s.db.Exec(q); err != nil {
@@ -326,6 +391,29 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.ensureColumn("comics", "description", "TEXT"); err != nil {
+		return err
+	}
+	// ---- 任务调度/断点续传/管理面板所需的增量列 ----
+	jobCols := []struct{ name, decl string }{
+		{"next_retry_at", "INTEGER DEFAULT 0"},   // 退避重试的可领取时间（unix ms）
+		{"max_attempts", "INTEGER DEFAULT 0"},    // 0 = 跟随全局策略
+		{"started_at", "INTEGER DEFAULT 0"},      // 最近一次开始执行时间
+		{"finished_at", "INTEGER DEFAULT 0"},     // 终态时间
+		{"bytes_done", "INTEGER DEFAULT 0"},      // 已落盘字节（含续传复用）
+		{"bytes_total", "INTEGER DEFAULT 0"},     // 已知总字节（可能为 0）
+		{"pages_done", "INTEGER DEFAULT 0"},      // 已完成的页数
+		{"pages_total", "INTEGER DEFAULT 0"},     // 总页数（拿到章节页表后更新）
+		{"current_chapter", "TEXT DEFAULT ''"},   // 当前章节标题
+		{"pause_requested", "INTEGER DEFAULT 0"}, // 运行中暂停请求
+		{"cancel_requested", "INTEGER DEFAULT 0"},
+		{"last_error_at", "INTEGER DEFAULT 0"},
+	}
+	for _, c := range jobCols {
+		if err := s.ensureColumn("jobs", c.name, c.decl); err != nil {
+			return err
+		}
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_jobs_schedule ON jobs(status, next_retry_at)`); err != nil {
 		return err
 	}
 	return nil

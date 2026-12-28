@@ -5,12 +5,12 @@ import "time"
 // Comic 是服务端对一部漫画的抽象标识。
 // (Source, ID) 是全局唯一键，等价于 App 的 (sourceKey, comicId)。
 type Comic struct {
-	Source string `json:"source"`
-	ID     string `json:"id"`
-	Title  string `json:"title"`
-	Subtitle string `json:"subtitle,omitempty"`
-	Cover  string `json:"cover,omitempty"`
-	Tags   []string `json:"tags,omitempty"`
+	Source   string   `json:"source"`
+	ID       string   `json:"id"`
+	Title    string   `json:"title"`
+	Subtitle string   `json:"subtitle,omitempty"`
+	Cover    string   `json:"cover,omitempty"`
+	Tags     []string `json:"tags,omitempty"`
 	// Author / Uploader / Description 供 NAS 兜底详情页使用。
 	//
 	// 这些字段源站的 ComicDetails 里有，但下载时若只存 title/cover，
@@ -75,13 +75,13 @@ type History struct {
 
 // CachedChapter 描述服务端已完整缓存的某一章。
 type CachedChapter struct {
-	Source    string    `json:"source"`
-	ComicID   string    `json:"comicId"`
-	ChapterID string    `json:"chapterId"`
+	Source       string `json:"source"`
+	ComicID      string `json:"comicId"`
+	ChapterID    string `json:"chapterId"`
 	ChapterTitle string `json:"chapterTitle,omitempty"`
 	// Dir 是相对 LibraryDir 的目录路径，客户端据此拼接媒体 URL。
-	Dir       string    `json:"dir"`
-	PageCount int       `json:"pageCount"`
+	Dir       string `json:"dir"`
+	PageCount int    `json:"pageCount"`
 	// Cover 是相对 LibraryDir 的封面路径（可能为空）。
 	Cover     string    `json:"cover,omitempty"`
 	Bytes     int64     `json:"bytes"`
@@ -102,12 +102,12 @@ const (
 
 // Job 是一个下载任务。粒度是"一部漫画的整体或指定章节"。
 type Job struct {
-	ID      int64     `json:"id"`
-	Source  string    `json:"source"`
-	ComicID string    `json:"comicId"`
-	Title   string    `json:"title,omitempty"`
+	ID      int64  `json:"id"`
+	Source  string `json:"source"`
+	ComicID string `json:"comicId"`
+	Title   string `json:"title,omitempty"`
 	// Chapters 为空表示"全部章节"。
-	Chapters []string `json:"chapters,omitempty"`
+	Chapters []string  `json:"chapters,omitempty"`
 	Status   JobStatus `json:"status"`
 	Progress float64   `json:"progress"`
 	Message  string    `json:"message,omitempty"`
@@ -115,11 +115,27 @@ type Job struct {
 	// Origin 记录任务来源: manual / favorite-sync / follow
 	Origin string `json:"origin,omitempty"`
 	// Attempts 已执行次数，用于限制自动重试（0 表示从未执行）。
-	Attempts  int       `json:"attempts,omitempty"`
+	Attempts int `json:"attempts,omitempty"`
 	// Priority 高的任务先被领取（面板"置顶"）。0 = 普通，1 = 置顶。
-	Priority  int       `json:"priority,omitempty"`
-	CreatedAt time.Time `json:"createdAt"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	Priority int `json:"priority,omitempty"`
+	// NextRetryAt 是退避重试的下一次可领取时间（nil 表示立即可领）。
+	NextRetryAt *time.Time `json:"nextRetryAt,omitempty"`
+	// MaxAttempts 为 0 时跟随全局重试策略。
+	MaxAttempts int        `json:"maxAttempts,omitempty"`
+	StartedAt   *time.Time `json:"startedAt,omitempty"`
+	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
+	// 断点续传与实时进度的持久化快照（SSE 未连接时也能看到进度）。
+	BytesDone       int64      `json:"bytesDone,omitempty"`
+	BytesTotal      int64      `json:"bytesTotal,omitempty"`
+	PagesDone       int        `json:"pagesDone,omitempty"`
+	PagesTotal      int        `json:"pagesTotal,omitempty"`
+	CurrentChapter  string     `json:"currentChapter,omitempty"`
+	PauseRequested  bool       `json:"pauseRequested,omitempty"`
+	CancelRequested bool       `json:"cancelRequested,omitempty"`
+	LastErrorAt     *time.Time `json:"lastErrorAt,omitempty"`
+	Deferred        int        `json:"deferred,omitempty"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	UpdatedAt       time.Time  `json:"updatedAt"`
 }
 
 // OpType 是同步操作类型。W2 协议是操作日志(operation log)模型：
@@ -141,14 +157,14 @@ const (
 
 // Op 是一条同步操作。ID 由服务端分配，单调递增，作为客户端拉取的游标。
 type Op struct {
-	ID       int64           `json:"id"`
-	ClientID string          `json:"clientId"`
-	Type     OpType          `json:"type"`
+	ID       int64  `json:"id"`
+	ClientID string `json:"clientId"`
+	Type     OpType `json:"type"`
 	// Lamport 用于同类操作之间的因果排序（Lamport 时钟）。
-	Lamport int64           `json:"lamport"`
-	Payload any             `json:"payload"`
+	Lamport int64 `json:"lamport"`
+	Payload any   `json:"payload"`
 	// Origin 是产生该操作的设备 ID，用于回显抑制。
-	At       time.Time       `json:"at"`
+	At time.Time `json:"at"`
 }
 
 // FavoriteOpPayload 是收藏增删的载荷。

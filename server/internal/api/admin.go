@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/eventhorizonsky/venera/server/internal/model"
 	"github.com/eventhorizonsky/venera/server/internal/store"
 )
 
@@ -36,8 +35,10 @@ func (s *Server) handleAdminLibrary(w http.ResponseWriter, r *http.Request) {
 	src := r.URL.Query().Get("source")
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	q := r.URL.Query().Get("q")
+	sort := r.URL.Query().Get("sort")
 
-	items, total, err := s.st.ListLibrary(src, limit, offset)
+	items, total, err := s.st.ListLibraryEx(src, q, sort, limit, offset)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -46,7 +47,7 @@ func (s *Server) handleAdminLibrary(w http.ResponseWriter, r *http.Request) {
 	// 封面扩展名由落盘时的魔数决定（png/jpg/webp…），不能假设 .png，
 	// 否则页面上会整排空白 —— 文件其实都在。
 	base := s.baseURL(r)
-	tq := s.mediaTokenQuery()
+	tq := s.mediaTokenQueryFor(r)
 	for i := range items {
 		if items[i].Cover == "" {
 			continue
@@ -59,8 +60,8 @@ func (s *Server) handleAdminLibrary(w http.ResponseWriter, r *http.Request) {
 	}
 	// items 为空时给空数组而不是 null：面板的 data.items.map 遇到 null
 	// 会抛 "Cannot read properties of null (reading 'map')"，切页直接报错。
-	if items == nil {
-		items = []store.LibraryItem{}
+	if limit <= 0 || limit > 500 {
+		limit = 48
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items": items, "total": total, "limit": limit, "offset": offset,
@@ -179,23 +180,24 @@ func (s *Server) handleAdminDeleteChapter(w http.ResponseWriter, r *http.Request
 // 支持分页与状态筛选；jobs 表为空时也返回空数组而非 null，
 // 面板的 list.map 才不会抛 "Cannot read properties of null"。
 func (s *Server) handleAdminJobs(w http.ResponseWriter, r *http.Request) {
-	status := r.URL.Query().Get("status")
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 	if limit <= 0 {
 		limit = 50
 	}
-	list, total, err := s.st.ListJobs(status, limit, offset)
+	q := r.URL.Query()
+	list, total, err := s.st.ListJobsEx(store.JobFilter{
+		Status: q.Get("status"), Source: q.Get("source"), Query: q.Get("q"), Origin: q.Get("origin"),
+		Sort: q.Get("sort"), Limit: limit, Offset: offset,
+	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	if list == nil {
-		list = []model.Job{}
-	}
+	counts, _ := s.st.JobCountsEx()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"jobs": list, "items": list,
-		"total": total, "limit": limit, "offset": offset,
+		"total": total, "limit": limit, "offset": offset, "counts": counts,
 	})
 }
 
@@ -228,7 +230,7 @@ func (s *Server) handleAdminComic(w http.ResponseWriter, r *http.Request) {
 					comicDir = comicDir[:i]
 				}
 				base := s.baseURL(r)
-				tq := s.mediaTokenQuery()
+				tq := s.mediaTokenQueryFor(r)
 				if p := s.probeCoverPath(comicDir); p != "" {
 					out["cover"] = base + "/api/v1/media/" + urlPathEscape(p) + tq
 				}
@@ -256,10 +258,10 @@ func (s *Server) handleComicFallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	base := s.baseURL(r)
-	tq := s.mediaTokenQuery()
+	tq := s.mediaTokenQueryFor(r)
 
 	out := map[string]any{
-		"source": srcKey,
+		"source":  srcKey,
 		"comicId": comicID,
 		"cached":  false,
 	}
@@ -339,10 +341,10 @@ func (s *Server) handleComicFallback(w http.ResponseWriter, r *http.Request) {
 					ok = true
 				}
 				fullList = append(fullList, map[string]any{
-					"id":      c.ID,
-					"title":   c.Title,
-					"group":   c.Group,
-					"cached":  ok,
+					"id":     c.ID,
+					"title":  c.Title,
+					"group":  c.Group,
+					"cached": ok,
 				})
 				hasCached = append(hasCached, ok)
 			}
@@ -370,14 +372,4 @@ func (s *Server) handleComicFallback(w http.ResponseWriter, r *http.Request) {
 	_ = tags
 
 	writeJSON(w, http.StatusOK, out)
-}
-
-// handleAdminIndex 返回内嵌面板。
-//
-// 注意：面板本身是静态资源，但其中调用的全是需要 token 的 API。
-// 因此这里不做额外鉴权（页面是空壳，不含数据），token 由用户填写。
-func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	_, _ = w.Write([]byte(adminHTML))
 }

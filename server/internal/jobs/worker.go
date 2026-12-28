@@ -23,6 +23,8 @@ type Worker struct {
 	// pollInterval 是队列空闲时的轮询间隔。
 	pollInterval time.Duration
 	logf         func(format string, args ...any)
+	// settings 是共享的运行时设置（重试策略、自动下载开关等）。
+	settings *SettingsStore
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -38,8 +40,9 @@ func NewWorker(st *store.Store, run SourceRunner, concurrency int) *Worker {
 		st:           st,
 		run:          run,
 		concurrency:  concurrency,
-		pollInterval: 2 * time.Second,
+		pollInterval: 1 * time.Second,
 		logf:         func(string, ...any) {},
+		settings:     NewSettingsStore(DefaultSettings()),
 	}
 }
 
@@ -54,7 +57,7 @@ func (w *Worker) Start(ctx context.Context) {
 	w.ctx, w.cancel = context.WithCancel(ctx)
 
 	// 重启时把上次中断的任务放回队列
-	if n, err := w.st.RequeueStaleJobs(); err == nil && n > 0 {
+	if n, err := w.st.RequeueStaleJobsEx(); err == nil && n > 0 {
 		w.logf("requeued %d stale jobs after restart", n)
 	}
 
@@ -86,7 +89,7 @@ func (w *Worker) loop(id int) {
 		default:
 		}
 
-		job, err := w.st.ClaimNextJob()
+		job, err := w.st.ClaimNextJobEx(time.Now())
 		if err != nil {
 			w.logf("worker %d: claim job: %v", id, err)
 			w.sleep(ticker)
@@ -98,7 +101,16 @@ func (w *Worker) loop(id int) {
 		}
 
 		w.logf("worker %d: running job %d (%s/%s)", id, job.ID, job.Source, job.ComicID)
+		w.bumpState()
 		w.runJob(id, job)
+		w.bumpState()
+	}
+}
+
+// bumpState 通知实时进度中心：任务集合发生变化，SSE 需要重查任务列表。
+func (w *Worker) bumpState() {
+	if w.dl != nil && w.dl.hub != nil {
+		w.dl.hub.BumpState()
 	}
 }
 
@@ -109,7 +121,7 @@ func (w *Worker) sleep(ticker *time.Ticker) {
 	}
 }
 
-func (w *Worker) runJob(workerID int, job *model.Job) {
+func (w *Worker) runJobLegacy(workerID int, job *model.Job) {
 	if w.dl == nil {
 		_ = w.st.UpdateJob(job.ID, model.JobFailed, 0, "", "no downloader configured")
 		return
@@ -210,11 +222,17 @@ func isRetriableError(msg string) bool {
 	permanent := []string{
 		"invalid url:",
 		"Custom domain is not set",
+		"Selected domain is unavailable",
 		"Setting not found",
 		"js rejected: TypeError",
 		"invalid login",
+		"Not logged in",
+		"not logged in",
+		"login required",
+		"unauthorized",
 		"401",
 		"403",
+		"status 404", "status 403", "status 401", "status 410",
 		// 需要登录才能看的页面：exhentai 的 302 就是这种情况。
 		// 重试一万次也还是需要 Cookie，必须由客户端同步登录态来解决。
 		"Invalid status code: 302",
@@ -232,8 +250,11 @@ func isRetriableError(msg string) bool {
 	}
 	retriable := []string{
 		"timeout", "i/o timeout", "EOF", "connection reset",
-		"429", "500", "502", "503", "504",
+		"429", "408", "425", "500", "502", "503", "504",
 		"no such host", "TLS handshake",
+		"connection refused", "broken pipe", "temporary failure",
+		"empty body", "unexpected EOF", "context deadline",
+		"image fetch: status 5", "image fetch: status 429",
 		// 上游限流/维护时会返回 HTML 错误页，源里的 JSON.parse 于是报
 		// "invalid character '<' looking for beginning of value"。
 		// 这属于临时故障，等一下往往就好了。
@@ -245,7 +266,9 @@ func isRetriableError(msg string) bool {
 			return true
 		}
 	}
-	return false
+	// 未知错误按临时故障处理：退避重试有上限且不会打满 worker。
+	// 确定性错误（配置缺失、登录失效、404 等）已在上面的 permanent 列表拦截。
+	return true
 }
 
 // Enqueue 为一个漫画排队下载，带去重。
@@ -275,7 +298,7 @@ func (w *Worker) Enqueue(source, comicID, title, origin string, chapters []strin
 			return 0, ErrAlreadyCached
 		}
 	}
-	return w.st.CreateJob(&model.Job{
+	return w.st.CreateJobEx(&model.Job{
 		Source: source, ComicID: comicID, Title: title,
 		Chapters: chapters, Origin: origin,
 	})
@@ -333,7 +356,7 @@ func (w *Worker) EnqueueIncremental(source, comicID, title, origin string, expli
 	// 显式章节：用户已经点名了要哪几章，不做差集。
 	if len(explicit) > 0 {
 		res.Missing = explicit
-		id, err := w.st.CreateJob(&model.Job{
+		id, err := w.st.CreateJobEx(&model.Job{
 			Source: source, ComicID: comicID, Title: title,
 			Chapters: explicit, Origin: origin,
 		})
@@ -368,7 +391,7 @@ func (w *Worker) EnqueueIncremental(source, comicID, title, origin string, expli
 			res.Reason = "up-to-date"
 			return res, nil
 		}
-		id, err := w.st.CreateJob(&model.Job{
+		id, err := w.st.CreateJobEx(&model.Job{
 			Source: source, ComicID: comicID, Title: title,
 			Chapters: nil, Origin: origin,
 		})
@@ -403,7 +426,7 @@ func (w *Worker) EnqueueIncremental(source, comicID, title, origin string, expli
 	}
 
 	res.Missing = missing
-	id, err := w.st.CreateJob(&model.Job{
+	id, err := w.st.CreateJobEx(&model.Job{
 		Source: source, ComicID: comicID, Title: title,
 		Chapters: missing, Origin: origin,
 	})

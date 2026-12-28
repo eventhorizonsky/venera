@@ -35,6 +35,9 @@ type Server struct {
 	hub     *jobs.Hub
 	log     *slog.Logger
 	started time.Time
+	// settings 是运行时下载策略（可由管理面板热更新）。
+	settings *jobs.SettingsStore
+	auth     *authState
 }
 
 // Config 是 API 层需要的配置子集。
@@ -48,18 +51,29 @@ type Config struct {
 	EnableWebDAV bool
 	WebDAVUser   string
 	WebDAVPass   string
+	// 会话有效期（默认 24h；记住登录默认 30 天，滑动续期）。
+	SessionTTL  time.Duration
+	RememberTTL time.Duration
+	// SecureCookie 强制 Cookie 带 Secure（反代 https 时自动识别，一般无需设置）。
+	SecureCookie bool
+	// 以下字段只用于管理面板展示运行参数（不含任何密钥）。
+	Workers         int
+	GlobalRPS       float64
+	ProxyConfigured bool
+	SourceListURL   string
 }
 
 // Deps 是构造 Server 的依赖集合。
 type Deps struct {
-	Config Config
-	Store  *store.Store
-	Sync   *syncer.Syncer
-	Source *source.Manager
-	Worker *jobs.Worker
-	DL     *jobs.Downloader
-	Hub    *jobs.Hub
-	Logger *slog.Logger
+	Config   Config
+	Store    *store.Store
+	Sync     *syncer.Syncer
+	Source   *source.Manager
+	Worker   *jobs.Worker
+	DL       *jobs.Downloader
+	Hub      *jobs.Hub
+	Logger   *slog.Logger
+	Settings *jobs.SettingsStore
 }
 
 // New 创建 API Server。
@@ -67,17 +81,23 @@ func New(d Deps) *Server {
 	if d.Logger == nil {
 		d.Logger = slog.Default()
 	}
-	return &Server{
-		cfg:     d.Config,
-		st:      d.Store,
-		sync:    d.Sync,
-		src:     d.Source,
-		worker:  d.Worker,
-		dl:      d.DL,
-		hub:     d.Hub,
-		log:     d.Logger,
-		started: time.Now(),
+	s := &Server{
+		cfg:      d.Config,
+		st:       d.Store,
+		sync:     d.Sync,
+		src:      d.Source,
+		worker:   d.Worker,
+		dl:       d.DL,
+		hub:      d.Hub,
+		log:      d.Logger,
+		started:  time.Now(),
+		settings: d.Settings,
+		auth:     &authState{limiter: newLoginLimiter()},
 	}
+	if s.settings == nil {
+		s.settings = jobs.NewSettingsStore(jobs.DefaultSettings())
+	}
+	return s
 }
 
 // Handler 返回配置好路由与中间件的 http.Handler。
@@ -87,6 +107,11 @@ func (s *Server) Handler() http.Handler {
 	// ---- 公开端点（无需鉴权）----
 	mux.HandleFunc("GET /api/v1/ping", s.handlePing)
 	mux.HandleFunc("GET /api/v1/info", s.handleInfo)
+	// 登录认证（公开）：状态、首次初始化、登录、退出
+	mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
+	mux.HandleFunc("POST /api/v1/auth/setup", s.handleAuthSetup)
+	mux.HandleFunc("POST /api/v1/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("POST /api/v1/auth/logout", s.handleAuthLogout)
 
 	// ---- 需要鉴权的 API ----
 	api := http.NewServeMux()
@@ -160,11 +185,40 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("GET /api/v1/admin/metadata", s.handleMetadataBackfill)
 	api.HandleFunc("POST /api/v1/admin/metadata", s.handleMetadataBackfill)
 
+	// ---- 现代化管理 API ----
+	api.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
+	api.HandleFunc("POST /api/v1/auth/password", s.handleChangePassword)
+	api.HandleFunc("GET /api/v1/admin/overview", s.handleAdminOverview)
+	api.HandleFunc("GET /api/v1/admin/jobs/{id}", s.handleAdminJobDetail)
+	api.HandleFunc("GET /api/v1/admin/jobs/{id}/events", s.handleAdminJobEvents)
+	api.HandleFunc("POST /api/v1/admin/jobs/bulk", s.handleAdminJobsBulk)
+	api.HandleFunc("POST /api/v1/admin/jobs/{id}/{action}", s.handleJobAction)
+	api.HandleFunc("GET /api/v1/admin/sources", s.handleAdminSources)
+	api.HandleFunc("GET /api/v1/admin/clients", s.handleAdminClients)
+	api.HandleFunc("DELETE /api/v1/admin/clients/{id}", s.handleAdminDeleteClient)
+	api.HandleFunc("GET /api/v1/admin/users", s.handleAdminUsers)
+	api.HandleFunc("POST /api/v1/admin/users", s.handleAdminCreateUser)
+	api.HandleFunc("PATCH /api/v1/admin/users/{id}", s.handleAdminUpdateUser)
+	api.HandleFunc("DELETE /api/v1/admin/users/{id}", s.handleAdminDeleteUser)
+	api.HandleFunc("GET /api/v1/admin/sessions", s.handleAdminSessions)
+	api.HandleFunc("DELETE /api/v1/admin/sessions/{id}", s.handleAdminDeleteSession)
+	api.HandleFunc("GET /api/v1/admin/audit", s.handleAdminAudit)
+	api.HandleFunc("GET /api/v1/admin/settings", s.handleAdminGetSettings)
+	api.HandleFunc("PUT /api/v1/admin/settings", s.handleAdminPutSettings)
+	api.HandleFunc("GET /api/v1/admin/system", s.handleAdminSystem)
+	api.HandleFunc("POST /api/v1/admin/maintenance/refetch-covers", s.handleRefetchCovers)
+	api.HandleFunc("POST /api/v1/admin/maintenance/audit-pages", s.handleAuditChapterPages)
+	api.HandleFunc("POST /api/v1/admin/maintenance/zero-pages", s.handleCleanupZeroPages)
+
 	mux.Handle("/api/v1/", s.authMiddleware(api))
 
 	// ---- 管理面板页面（静态空壳，数据靠 token 拉取）----
 	mux.HandleFunc("GET /admin", s.handleAdminIndex)
 	mux.HandleFunc("GET /admin/", s.handleAdminIndex)
+	mux.HandleFunc("GET /admin/assets/{file}", s.handleAdminAsset)
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/admin/", http.StatusFound)
+	})
 
 	// ---- WebDAV 兼容（W1 兜底）----
 	if s.cfg.EnableWebDAV {
@@ -238,35 +292,45 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
-// authMiddleware 校验 Bearer Token。
-//
-// Token 为空时放行（仅建议纯内网场景），并在日志中警告。
+// authMiddleware 统一认证：
+//   - 静态 Bearer / X-Api-Token（App 客户端兼容，等价管理员）；
+//   - 持久化会话 Cookie（管理面板），写操作额外校验 X-CSRF-Token；
+//   - viewer 角色只读；
+//   - 未初始化且未配置静态 Token 时，除公开端点外一律 401。
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.cfg.Token == "" {
-			next.ServeHTTP(w, r)
+		p, err := s.resolvePrincipal(r)
+		if err != nil || p == nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized", "code": "unauthorized"})
 			return
 		}
-		got := bearerToken(r)
-		if got == "" {
-			got = r.Header.Get("X-Api-Token")
+		writeMethod := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
+		if p.Kind == "session" && p.Session != nil {
+			if writeMethod {
+				csrf := r.Header.Get("X-CSRF-Token")
+				if csrf == "" || subtle.ConstantTimeCompare([]byte(csrf), []byte(p.Session.CSRFToken)) != 1 {
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "CSRF token 无效，请刷新页面重试", "code": "csrf"})
+					return
+				}
+			}
+			if writeMethod && p.Role != "admin" {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "当前账号为只读角色", "code": "readonly"})
+				return
+			}
+			// 滑动续期：每 60 秒最多写一次库
+			now := time.Now()
+			if now.Sub(p.Session.LastSeenAt) > time.Minute {
+				newExpiry := now.Add(time.Duration(p.Session.TTLSeconds) * time.Second)
+				if err := s.st.TouchSession(p.Session.ID, now, newExpiry); err == nil {
+					p.Session.LastSeenAt = now
+					p.Session.ExpiresAt = newExpiry
+					if c, cerr := r.Cookie(sessionCookieName); cerr == nil && c.Value != "" {
+						s.setSessionCookie(w, r, c.Value, time.Duration(p.Session.TTLSeconds)*time.Second)
+					}
+				}
+			}
 		}
-		// 图片/封面这类请求由 <img>/播放器直接发起，无法附加自定义 header，
-		// 所以接受 ?token= 查询参数。仅对只读的 media 路径放宽，
-		// 避免把 token 泄漏进会写数据的接口 URL 里。
-		// SSE（jobs/events）同理：EventSource 是浏览器原生构造，
-		// 无法带 Authorization header，只能走查询参数。
-		if got == "" &&
-			(strings.HasPrefix(r.URL.Path, "/api/v1/media/") ||
-				r.URL.Path == "/api/v1/jobs/events") {
-			got = r.URL.Query().Get("token")
-		}
-		// 常量时间比较，避免时序侧信道
-		if subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) != 1 {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
-			return
-		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(withPrincipal(r.Context(), p)))
 	})
 }
 
@@ -300,12 +364,13 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	srcs := s.src.List()
 	folders, _ := s.st.Folders()
 	cursor, _ := s.st.MaxOpID()
+	userCount, _ := s.st.CountUsers()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"service":       "venera-nas",
 		"version":       s.cfg.Version,
 		"protocol":      "w2",
-		"authRequired":  s.cfg.Token != "",
+		"authRequired":  s.cfg.Token != "" || userCount > 0,
 		"libraryBytes":  libBytes,
 		"sourceCount":   len(srcs),
 		"sources":       srcs,
@@ -521,7 +586,7 @@ func (s *Server) handleLibraryComic(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]chapterView, 0, len(chapters))
 	base := s.baseURL(r)
-	tq := s.mediaTokenQuery()
+	tq := s.mediaTokenQueryFor(r)
 	for _, c := range chapters {
 		v := chapterView{CachedChapter: c}
 		for i := 0; i < c.PageCount; i++ {
@@ -591,7 +656,7 @@ func (s *Server) handleChapter(w http.ResponseWriter, r *http.Request) {
 	}
 
 	base := s.baseURL(r)
-	tq := s.mediaTokenQuery()
+	tq := s.mediaTokenQueryFor(r)
 	pages := make([]string, 0, ch.PageCount)
 	for i := 0; i < ch.PageCount; i++ {
 		pages = append(pages, fmt.Sprintf("%s/api/v1/media/%s/%d%s%s", base,
@@ -620,6 +685,16 @@ func (s *Server) mediaTokenQuery() string {
 		return ""
 	}
 	return "?token=" + url.QueryEscape(s.cfg.Token)
+}
+
+// mediaTokenQueryFor 对已登录的浏览器会话不把静态 Token 拼进媒体 URL：
+// 图片请求会自动携带 HttpOnly 会话 Cookie，无需在 DOM / 日志里暴露静态密钥。
+// App 客户端使用 Bearer Token 时仍按旧格式下发 ?token=，保证 <img> 可直接加载。
+func (s *Server) mediaTokenQueryFor(r *http.Request) string {
+	if p := principalFrom(r); p != nil && p.Kind == "session" {
+		return ""
+	}
+	return s.mediaTokenQuery()
 }
 
 // pageExt 探测页面文件的实际扩展名（落盘时按魔数决定了扩展名）。
@@ -745,6 +820,9 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if s.hub != nil {
+		s.hub.BumpState()
+	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"jobId": res.JobID, "status": "pending", "queued": true,
 		"total": res.Total, "cached": res.Cached,
@@ -780,6 +858,9 @@ func (s *Server) handleDownloadFavorites(w http.ResponseWriter, r *http.Request)
 	if !isDry {
 		s.log.Info("favorites backfill", "queued", plan.Queued,
 			"candidates", plan.Candidates, "failed", plan.Failed)
+		if plan.Queued > 0 && s.hub != nil {
+			s.hub.BumpState()
+		}
 	}
 	writeJSON(w, http.StatusOK, plan)
 }
@@ -838,12 +919,12 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid id"})
 		return
 	}
-	ok, err := s.st.CancelJob(id)
+	res, err := s.st.CancelJobEx(id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	if !ok {
+	if res == "" {
 		job, _ := s.st.GetJob(id)
 		st := ""
 		if job != nil {
@@ -852,7 +933,13 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "cannot cancel job in status " + st})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"cancelled": true})
+	if res == "cancel-requested" && s.dl != nil {
+		s.dl.Interrupt(id, "cancel")
+	}
+	if s.hub != nil {
+		s.hub.BumpState()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"cancelled": true, "result": res})
 }
 
 // handleRetryFailed 把失败的任务重新排队（按漫画去重）。
@@ -865,12 +952,15 @@ func (s *Server) handleRetryFailed(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
-	n, err := s.st.RetryFailedJobs(req.Source)
+	n, err := s.st.RetryFailedJobsEx(req.Source)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
 	s.log.Info("retry", "requeued", n, "source", req.Source)
+	if s.hub != nil && n > 0 {
+		s.hub.BumpState()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"requeued": n})
 }
 

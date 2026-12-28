@@ -29,6 +29,14 @@ services:
       # ---- 必填 ----
       # 客户端访问用的共享密钥。留空则不鉴权（仅建议纯内网）。
       VENERA_TOKEN: "change-me-to-a-long-random-string"
+      # ---- 管理控制台（/admin/）----
+      # 首次访问 /admin/ 会引导创建管理员；若不想走网页初始化，可在无账号时
+      # 用下面两项在启动时直接创建初始管理员（密码至少 8 位，含字母和数字）：
+      # VENERA_ADMIN_USER: "admin"
+      # VENERA_ADMIN_PASSWORD: "change-me-AdminPass123"
+      # 普通会话有效期（小时，滑动续期）与"记住登录"有效期（天）
+      # VENERA_SESSION_HOURS: "24"
+      # VENERA_REMEMBER_DAYS: "30"
       # ---- 推荐 ----
       # 反代场景填外部可访问地址，服务端据此生成图片绝对 URL
       # VENERA_PUBLIC_BASE_URL: "https://nas.example.com"

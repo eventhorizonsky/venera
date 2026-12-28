@@ -20,10 +20,11 @@ import (
 	"time"
 
 	"github.com/eventhorizonsky/venera/server/assets"
-	"github.com/eventhorizonsky/venera/server/internal/jshost"
 	"github.com/eventhorizonsky/venera/server/internal/api"
+	"github.com/eventhorizonsky/venera/server/internal/auth"
 	"github.com/eventhorizonsky/venera/server/internal/config"
 	"github.com/eventhorizonsky/venera/server/internal/jobs"
+	"github.com/eventhorizonsky/venera/server/internal/jshost"
 	"github.com/eventhorizonsky/venera/server/internal/model"
 	"github.com/eventhorizonsky/venera/server/internal/source"
 	"github.com/eventhorizonsky/venera/server/internal/store"
@@ -38,6 +39,7 @@ func main() {
 		showVersion = flag.Bool("version", false, "print version and exit")
 		doMigrate   = flag.Bool("import", false, "import a .venera archive then exit")
 		importPath  = flag.String("archive", "", "path to .venera archive (with -import)")
+		resetUser   = flag.String("reset-password", "", "reset the password of the given admin user (reads VENERA_NEW_PASSWORD) then exit")
 	)
 	flag.Parse()
 
@@ -57,13 +59,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := run(cfg, logger, *doMigrate, *importPath); err != nil {
+	if err := run(cfg, logger, *doMigrate, *importPath, *resetUser); err != nil {
 		logger.Error("fatal", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(cfg config.Config, logger *slog.Logger, doImport bool, archive string) error {
+func run(cfg config.Config, logger *slog.Logger, doImport bool, archive string, resetUser string) error {
 	// ---- 存储 ----
 	st, err := store.Open(cfg.DataDir, cfg.LibraryDir)
 	if err != nil {
@@ -73,13 +75,22 @@ func run(cfg config.Config, logger *slog.Logger, doImport bool, archive string) 
 	if err := st.EnsureDirs(); err != nil {
 		return fmt.Errorf("ensure dirs: %w", err)
 	}
+	// ---- 管理端账号：环境变量引导 / 密码重置 ----
+	if resetUser != "" {
+		return resetPassword(st, resetUser, os.Getenv("VENERA_NEW_PASSWORD"))
+	}
+	if err := bootstrapAdmin(st, logger); err != nil {
+		return err
+	}
+	// 清理过期会话（启动时 + 每小时）
+	_, _ = st.DeleteExpiredSessions(time.Now())
 
 	// ---- 源管理器 ----
 	srcMgr, err := source.NewManager(source.Options{
-		DataDir:  cfg.DataDir,
-		Store:    &storeAdapter{st},
-		InitJS:   assets.InitJS,
-		Logger:   func(level, title, content string) {
+		DataDir: cfg.DataDir,
+		Store:   &storeAdapter{st},
+		InitJS:  assets.InitJS,
+		Logger: func(level, title, content string) {
 			if level == "error" {
 				logger.Error("source", "title", title, "msg", content)
 			} else if level == "warning" {
@@ -108,9 +119,24 @@ func run(cfg config.Config, logger *slog.Logger, doImport bool, archive string) 
 	hub := jobs.NewHub()
 	defer hub.Close()
 
+	// ---- 运行时设置（持久化在 settings 表，管理面板可热更新）----
+	settings := jobs.DefaultSettings()
+	settings.DownloadConcurrency = cfg.DownloadConcurrency
+	settings.AutoDownloadFavorites = cfg.AutoDownloadFavorites
+	settings.MaxLibraryBytes = cfg.MaxLibraryBytes
+	if ok, err := st.GetSetting("runtime_settings", &settings); err != nil {
+		logger.Warn("load runtime settings failed, using defaults", "err", err)
+	} else if ok {
+		settings = settings.Normalize()
+		logger.Info("runtime settings loaded", "concurrency", settings.DownloadConcurrency,
+			"maxAttempts", settings.MaxAttempts, "retryBaseSeconds", settings.RetryBaseSeconds)
+	}
+	settingsStore := jobs.NewSettingsStore(settings)
+
 	// ---- 下载器 ----
 	dl := jobs.NewDownloader(st, &runnerAdapter{srcMgr}, cfg.DownloadConcurrency)
 	dl.SetHub(hub)
+	dl.SetSettingsStore(settingsStore)
 	dl.SetLogger(func(format string, args ...any) {
 		logger.Info("download", "msg", fmt.Sprintf(format, args...))
 	})
@@ -123,6 +149,14 @@ func run(cfg config.Config, logger *slog.Logger, doImport bool, archive string) 
 		// 重定向被拦曾导致 picacg 封面全数下载失败），代理配置由
 		// SetProxyProvider 注册的进程级读取器提供。
 		return jshost.FetchImageWithProxy(nil, url, headers)
+	})
+	// 可续传下载：HTTP Range + 本地残片 + ETag/If-Range 校验。
+	dl.SetResumableFetch(func(ctx context.Context, url string, headers map[string]string, partPath string) (int64, error) {
+		res, err := jshost.FetchImageResumable(ctx, url, headers, partPath)
+		if err != nil {
+			return 0, err
+		}
+		return res.BytesWritten, nil
 	})
 	dl.SetTransform(func(initJS string, cfg *jobs.ImageConfig, data []byte) ([]byte, error) {
 		if initJS == "" {
@@ -148,6 +182,7 @@ func run(cfg config.Config, logger *slog.Logger, doImport bool, archive string) 
 	// ---- 任务 worker ----
 	worker := jobs.NewWorker(st, &runnerAdapter{srcMgr}, cfg.Workers)
 	worker.SetDownloader(dl)
+	worker.SetSettingsStore(settingsStore)
 	worker.SetLogger(func(format string, args ...any) {
 		logger.Info("worker", "msg", fmt.Sprintf(format, args...))
 	})
@@ -155,9 +190,14 @@ func run(cfg config.Config, logger *slog.Logger, doImport bool, archive string) 
 	// 收藏新增 → 自动排队下载
 	if cfg.AutoDownloadFavorites {
 		syncEngine.OnNewFavorites = func(items []model.Favorite) error {
+			// 运行时可在管理面板关闭自动下载（无需重启）
+			if !settingsStore.Get().AutoDownloadFavorites {
+				return nil
+			}
 			for _, f := range items {
 				_, err := worker.Enqueue(f.Source, f.ID, f.Title, "favorite-sync", nil)
 				if err == nil {
+					hub.BumpState()
 					continue
 				}
 				// 已在队列 / 已缓存都是正常情况：客户端每次启动都会
@@ -209,13 +249,21 @@ func run(cfg config.Config, logger *slog.Logger, doImport bool, archive string) 
 	// jshost.Host，Cookie 由 store 实时读取，不存在"持有旧 Cookie
 	// 的常驻实例"。
 	syncEngine.OnSourceCredentials = func(sourceKey string) error {
-		n, err := st.ResetDeferredJobs(sourceKey)
+		n, err := st.WakeDeferredJobs(sourceKey)
 		if err != nil {
 			return err
 		}
+		// 之前因登录态失效而失败的任务也自动复活，无需手动点重试。
+		m, _ := st.RequeueAuthFailedJobs(sourceKey)
 		if n > 0 {
 			logger.Info("credentials synced, requeued deferred jobs",
 				"source", sourceKey, "count", n)
+		}
+		if m > 0 {
+			logger.Info("credentials synced, requeued auth-failed jobs", "source", sourceKey, "count", m)
+		}
+		if hub != nil && (n > 0 || m > 0) {
+			hub.BumpState()
 		}
 		return nil
 	}
@@ -234,22 +282,29 @@ func run(cfg config.Config, logger *slog.Logger, doImport bool, archive string) 
 	// ---- API ----
 	srv := api.New(api.Deps{
 		Config: api.Config{
-			Token:         cfg.Token,
-			PublicBaseURL: cfg.PublicBaseURL,
-			LibraryDir:    cfg.LibraryDir,
-			DataDir:       cfg.DataDir,
-			Version:       version,
-			EnableWebDAV:  true,
-			WebDAVUser:    envOr("VENERA_WEBDAV_USER", "venera"),
-			WebDAVPass:    envOr("VENERA_WEBDAV_PASS", "venera"),
+			Token:           cfg.Token,
+			PublicBaseURL:   cfg.PublicBaseURL,
+			LibraryDir:      cfg.LibraryDir,
+			DataDir:         cfg.DataDir,
+			Version:         version,
+			EnableWebDAV:    true,
+			WebDAVUser:      envOr("VENERA_WEBDAV_USER", "venera"),
+			WebDAVPass:      envOr("VENERA_WEBDAV_PASS", "venera"),
+			SessionTTL:      cfg.SessionTTL,
+			RememberTTL:     cfg.RememberTTL,
+			Workers:         cfg.Workers,
+			GlobalRPS:       cfg.GlobalRPS,
+			ProxyConfigured: strings.TrimSpace(cfg.Proxy) != "" && !strings.EqualFold(cfg.Proxy, "none") && !strings.EqualFold(cfg.Proxy, "direct"),
+			SourceListURL:   cfg.SourceListURL,
 		},
-		Store:  st,
-		Sync:   syncEngine,
-		Source: srcMgr,
-		Worker: worker,
-		DL:     dl,
-		Hub:    hub,
-		Logger: logger,
+		Store:    st,
+		Sync:     syncEngine,
+		Source:   srcMgr,
+		Worker:   worker,
+		DL:       dl,
+		Hub:      hub,
+		Logger:   logger,
+		Settings: settingsStore,
 	})
 
 	// 一次性导入模式（迁移旧数据）
@@ -264,6 +319,19 @@ func run(cfg config.Config, logger *slog.Logger, doImport bool, archive string) 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	worker.Start(ctx)
+	// 会话清理循环
+	go func() {
+		t := time.NewTicker(time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				_, _ = st.DeleteExpiredSessions(time.Now())
+			}
+		}
+	}()
 
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,
@@ -315,6 +383,70 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// bootstrapAdmin 在没有任何账号时，根据 VENERA_ADMIN_USER / VENERA_ADMIN_PASSWORD
+// 创建初始管理员。未配置则保持"首次访问 /admin 时初始化"的流程。
+func bootstrapAdmin(st *store.Store, logger *slog.Logger) error {
+	n, err := st.CountUsers()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	username := strings.TrimSpace(os.Getenv("VENERA_ADMIN_USER"))
+	password := os.Getenv("VENERA_ADMIN_PASSWORD")
+	if username == "" || password == "" {
+		return nil
+	}
+	if err := auth.ValidatePassword(password, username); err != nil {
+		logger.Warn("VENERA_ADMIN_PASSWORD rejected, falling back to web setup", "err", err)
+		return nil
+	}
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		return err
+	}
+	if _, err := st.CreateUser(username, hash, "admin"); err != nil {
+		return fmt.Errorf("create bootstrap admin: %w", err)
+	}
+	st.AppendAudit(store.AuditEntry{
+		Username: username, Action: "auth.bootstrap", Target: username,
+		Detail: "由环境变量 VENERA_ADMIN_USER 创建初始管理员", Status: "ok",
+	})
+	logger.Info("bootstrap admin created", "username", username)
+	return nil
+}
+
+// resetPassword 是离线救援入口：venera-nas -reset-password <user>（密码取自 VENERA_NEW_PASSWORD）。
+func resetPassword(st *store.Store, username, newPassword string) error {
+	if newPassword == "" {
+		return errors.New("VENERA_NEW_PASSWORD is required with -reset-password")
+	}
+	u, err := st.GetUserByUsername(username)
+	if err != nil {
+		return err
+	}
+	if u == nil {
+		return fmt.Errorf("user %q not found", username)
+	}
+	if err := auth.ValidatePassword(newPassword, u.Username); err != nil {
+		return err
+	}
+	hash, err := auth.HashPassword(newPassword)
+	if err != nil {
+		return err
+	}
+	if err := st.SetUserPassword(u.ID, hash); err != nil {
+		return err
+	}
+	if err := st.DeleteUserSessions(u.ID, ""); err != nil {
+		return err
+	}
+	st.AppendAudit(store.AuditEntry{Username: u.Username, UserID: u.ID, Action: "auth.reset", Target: u.Username, Detail: "离线重置密码，所有会话已失效", Status: "ok"})
+	fmt.Println("password reset ok for", u.Username)
+	return nil
 }
 
 // storeAdapter 把 store.Store 适配成 jshost.SourceDataStore。

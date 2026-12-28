@@ -262,7 +262,13 @@ type chapterAwareRunner struct {
 }
 
 func (c *chapterAwareRunner) LoadDetail(k, id string) (*model.ComicDetail, error) {
-	return c.ok.LoadDetail(k, id)
+	return &model.ComicDetail{
+		Comic: model.Comic{Source: k, ID: id, Title: "t"},
+		Chapters: []model.Chapter{
+			{ID: "1", Title: "ok"},
+			{ID: "2", Title: "will fail"},
+		},
+	}, nil
 }
 
 func (c *chapterAwareRunner) LoadEpisodes(k, comicID, ep string) ([]string, error) {
@@ -276,9 +282,10 @@ func (c *chapterAwareRunner) ImageConfigFor(k, comicID, ep, img string) (*ImageC
 	return c.ok.ImageConfigFor(k, comicID, ep, img)
 }
 
-// TestJobContinuesAfterOneChapterFails 锁住"一章毁全本"的修复：
+// TestJobContinuesAfterOneChapterFails 锁住"失败章节自动续传"的语义：
 //
-//	RunJob 现在会跳过失败章节继续往下，只有**全部**失败才判整本失败。
+//	一章失败不再把整本标成 done（那是假完成），而是继续下载其余章节，
+//	保留已完成章节与失败章节的页级断点，由 worker 退避重试直到补齐。
 func TestJobContinuesAfterOneChapterFails(t *testing.T) {
 	st := newTestStore(t)
 	run := &fakeRunner{pages: []string{"https://example.test/0.jpg"}}
@@ -298,14 +305,6 @@ func TestJobContinuesAfterOneChapterFails(t *testing.T) {
 		t.Fatalf("create job: %v", err)
 	}
 
-	detail := &model.ComicDetail{
-		Comic: model.Comic{Source: "s", ID: "c", Title: "t"},
-		Chapters: []model.Chapter{
-			{ID: "1", Title: "ok"},
-			{ID: "2", Title: "will fail"},
-		},
-	}
-
 	// 让第 2 章加载页面失败（源站报错），第 1 章正常。
 	//
 	// 注意不能再用 `run.pages = nil` 来表达这件事：现在"0 页"是
@@ -320,16 +319,35 @@ func TestJobContinuesAfterOneChapterFails(t *testing.T) {
 	dl.SetFetch(func(string, map[string]string) ([]byte, error) {
 		return pngBytes(), nil
 	})
-	if err := dl.RunJob(jobID, detail); err != nil {
-		// 两个章节中一个成功一个失败 → 应判成功（部分完成）
-		t.Fatalf("job should tolerate one failed chapter, got %v", err)
+	w := NewWorker(st, &chapterAwareRunner{
+		ok:   base,
+		fail: fmt.Errorf("load pages: Invalid status code: 500"),
+	}, 1)
+	w.SetDownloader(dl)
+	claimed, err := st.ClaimNextJobEx(timeNow())
+	if err != nil || claimed == nil {
+		t.Fatalf("claim job: %v", err)
 	}
+	w.runJob(0, claimed)
 
-	job, _ := st.GetJob(jobID)
+	job, _ := st.GetJobEx(jobID)
 	if job == nil {
 		t.Fatal("job missing")
 	}
-	if job.Status != model.JobDone {
-		t.Fatalf("expected done with partial chapters, got %s (%s)", job.Status, job.Message)
+	if job.Status != model.JobPending {
+		t.Fatalf("expected pending (scheduled for retry), got %s (%s)", job.Status, job.Message)
+	}
+	if job.NextRetryAt == nil || !job.NextRetryAt.After(timeNow()) {
+		t.Fatalf("expected a future nextRetryAt, got %v", job.NextRetryAt)
+	}
+	if job.Attempts != 1 {
+		t.Fatalf("attempts = %d, want 1", job.Attempts)
+	}
+	ids, _ := st.CachedChapterIDs("s", "c")
+	if !ids["1"] {
+		t.Fatal("the successful chapter must stay cached across retries")
+	}
+	if ids["2"] {
+		t.Fatal("the failed chapter must not be marked cached")
 	}
 }

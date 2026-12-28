@@ -46,27 +46,35 @@ func (s *Server) handleJobAction(w http.ResponseWriter, r *http.Request) {
 	msg := ""
 	switch action {
 	case "pause":
-		var st string
-		st, err = s.st.PauseJob(id)
-		ok = st != "" || err == nil
-		msg = st
+		var res string
+		res, err = s.st.PauseJobEx(id)
+		if err == nil && res == "pause-requested" && s.dl != nil {
+			s.dl.Interrupt(id, "pause")
+		}
+		ok = res != ""
+		msg = res
 	case "resume":
-		ok, err = s.st.ResumeJob(id)
+		ok, err = s.st.ResumeJobEx(id)
 		msg = "resumed"
 	case "top":
-		ok, err = s.st.SetJobPriority(id, 1)
+		ok, err = s.st.SetJobPriorityEx(id, 1)
 		msg = "topped"
 	case "untop":
-		ok, err = s.st.SetJobPriority(id, 0)
+		ok, err = s.st.SetJobPriorityEx(id, 0)
 		msg = "untopped"
 	case "cancel":
-		ok, err = s.st.CancelJob(id)
-		msg = "cancelled"
+		var res string
+		res, err = s.st.CancelJobEx(id)
+		if err == nil && res == "cancel-requested" && s.dl != nil {
+			s.dl.Interrupt(id, "cancel")
+		}
+		ok = res != ""
+		msg = res
 	case "retry":
-		ok, err = s.st.RetryJob(id)
+		ok, err = s.st.RetryJobEx(id)
 		msg = "requeued"
 	case "delete":
-		ok, err = s.st.DeleteJob(id)
+		ok, err = s.st.DeleteJobEx(id)
 		if errors.Is(err, store.ErrJobRunning) {
 			// 运行中的任务不能删：worker 靠 jobs 行里的 message 判断
 			// 该不该停，行没了它就再也停不下来（会继续下完整本）。
@@ -75,10 +83,15 @@ func (s *Server) handleJobAction(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		if err == nil && ok && s.hub != nil {
-			// 清掉内存里的实时状态，否则面板会继续显示这一行的进度
-			s.hub.Clear(id)
-			s.hub.BumpState()
+		if err == nil && ok {
+			if s.dl != nil {
+				s.dl.CleanupJob(id)
+			}
+			if s.hub != nil {
+				// 清掉内存里的实时状态，否则面板会继续显示这一行的进度
+				s.hub.Clear(id)
+				s.hub.BumpState()
+			}
 		}
 		msg = "deleted"
 	default:
@@ -95,6 +108,10 @@ func (s *Server) handleJobAction(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if s.hub != nil {
+		s.hub.BumpState()
+	}
+	s.audit(r, principalFrom(r), "job."+action, fmt.Sprintf("#%d", id), "result="+msg, "ok")
 	s.log.Info("job action", "id", id, "action", action, "result", msg)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": action, "result": msg})
 }
@@ -138,7 +155,7 @@ func (s *Server) handleJobsEvents(w http.ResponseWriter, r *http.Request) {
 
 	// 立即推一帧任务列表，客户端不用等第一个 tick
 	sendJobs := func() bool {
-		jobs, _, err := s.st.ListJobs(statusFilter, 50, 0)
+		jobs, _, err := s.st.ListJobsEx(store.JobFilter{Status: statusFilter, Limit: 200})
 		if err != nil {
 			return true
 		}

@@ -50,6 +50,13 @@ type Downloader struct {
 	hub *Hub
 	// logger
 	logf func(format string, args ...any)
+	// settings 是运行时设置（并发、退避策略），与 API / worker 共享。
+	settings *SettingsStore
+	// resumeFetch 是可续传（Range + 本地残片）下载实现；为 nil 时退回内存下载。
+	resumeFetch ResumeFetchFunc
+	// controls 保存运行中任务的取消句柄（暂停/取消即时打断）。
+	ctrlMu   sync.Mutex
+	controls map[int64]*jobControl
 }
 
 // SetHub 注入实时进度中心。
@@ -80,6 +87,8 @@ func NewDownloader(st *store.Store, run SourceRunner, concurrency int) *Download
 		run:         run,
 		concurrency: concurrency,
 		logf:        func(string, ...any) {},
+		settings:    NewSettingsStore(DefaultSettings()),
+		controls:    map[int64]*jobControl{},
 	}
 }
 
@@ -151,7 +160,7 @@ func coverExists(baseDir string) bool {
 //	<library>/<漫画目录名>/<章节目录名>/0.png 1.png ...
 //
 // 这样客户端的"本地阅读"逻辑可以零改动复用。
-func (d *Downloader) RunJob(jobID int64, detail *model.ComicDetail) error {
+func (d *Downloader) runJobLegacy(jobID int64, detail *model.ComicDetail) error {
 	if detail == nil {
 		return fmt.Errorf("nil comic detail")
 	}

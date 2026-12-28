@@ -63,6 +63,11 @@ type Config struct {
 	// ProxyBypass 是需要绕过代理的目标列表，逗号分隔。
 	// 默认已包含局域网网段，避免把 NAS 自身流量送进代理。
 	ProxyBypass string
+
+	// SessionTTL 是管理面板普通登录会话的有效期（滑动续期）。
+	SessionTTL time.Duration
+	// RememberTTL 是勾选"记住登录"后的会话有效期。
+	RememberTTL time.Duration
 }
 
 // DefaultProxyBypass 是默认的代理绕过列表（局域网 + 回环）。
@@ -70,17 +75,19 @@ const DefaultProxyBypass = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192
 
 func Default() Config {
 	return Config{
-		Listen:             ":8080",
-		DataDir:            "/data",
-		LibraryDir:         "/library",
-		SourceListURL:      "https://cdn.jsdelivr.net/gh/venera-app/venera-configs@main/index.json",
-		Workers:            4,
-		DownloadConcurrency: 6,
-		GlobalRPS:          3,
-		SyncRetention:      90 * 24 * time.Hour,
+		Listen:                ":8080",
+		DataDir:               "/data",
+		LibraryDir:            "/library",
+		SourceListURL:         "https://cdn.jsdelivr.net/gh/venera-app/venera-configs@main/index.json",
+		Workers:               4,
+		DownloadConcurrency:   6,
+		GlobalRPS:             3,
+		SyncRetention:         90 * 24 * time.Hour,
 		AutoDownloadFavorites: true,
-		Proxy:              "",
-		ProxyBypass:        DefaultProxyBypass,
+		Proxy:                 "",
+		ProxyBypass:           DefaultProxyBypass,
+		SessionTTL:            24 * time.Hour,
+		RememberTTL:           30 * 24 * time.Hour,
 	}
 }
 
@@ -169,6 +176,12 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("VENERA_PROXY_BYPASS"); v != "" {
 		c.ProxyBypass = v
+	}
+	if v, err := envInt("VENERA_SESSION_HOURS"); err == nil && v > 0 {
+		c.SessionTTL = time.Duration(v) * time.Hour
+	}
+	if v, err := envInt("VENERA_REMEMBER_DAYS"); err == nil && v > 0 {
+		c.RememberTTL = time.Duration(v) * 24 * time.Hour
 	}
 }
 
