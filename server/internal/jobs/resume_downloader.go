@@ -584,6 +584,11 @@ func (d *Downloader) fetchPageToFile(ctx context.Context, detail *model.ComicDet
 	} else {
 		c, err := d.run.ImageConfigFor(detail.Source, imgURL, detail.ID, ch.ID)
 		if err != nil {
+			// 不要吞掉 onImageLoad 的失败：ehentai 等源 loadEp 返回的是页码，
+			// 真实 URL 现查；解析失败时退回空配置会把页码当 URL 去请求。
+			return 0, fmt.Errorf("image config for page %q: %w", imgURL, err)
+		}
+		if c == nil {
 			c = &ImageConfig{}
 		}
 		cfg = c
@@ -596,6 +601,9 @@ func (d *Downloader) fetchPageToFile(ctx context.Context, detail *model.ComicDet
 			url = cfg.URL
 		}
 		headers = cfg.Headers
+	}
+	if !isHTTPImageURL(url) {
+		return 0, fmt.Errorf("image fetch: page %q resolved to unusable url %q (source returned no resolvable url)", imgURL, url)
 	}
 	finalPath := filepath.Join(partialDir, fmt.Sprintf("%d.img", idx))
 	partPath := filepath.Join(partialDir, fmt.Sprintf("%d.part", idx))

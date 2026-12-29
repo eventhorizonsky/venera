@@ -659,11 +659,10 @@ func (d *Downloader) fetchImageWithRetry(detail *model.ComicDetail, ch model.Cha
 // 以及上游在限流时返回的 HTML 错误页（表现为解码失败）。
 // 404/403 这类确定性失败不重试。
 func isRetriableImageError(msg string) bool {
-	permanent := []string{"status 404", "status 403", "status 401", "status 410"}
-	for _, p := range permanent {
-		if strings.Contains(msg, p) {
-			return false
-		}
+	// 只认带 HTTP 上下文的状态码（"status 404" / "Invalid status code: 401"）。
+	// 裸数字子串会被失败页索引列表（[... 401 ... 404 ...]）误伤。
+	if code := httpStatusCodeFromMessage(msg); code >= 300 {
+		return statusCodeIsTransient(code)
 	}
 	return true
 }
@@ -676,6 +675,13 @@ func (d *Downloader) fetchWithConfig(detail *model.ComicDetail, ch model.Chapter
 	} else {
 		c, err := d.run.ImageConfigFor(detail.Source, imgURL, detail.ID, ch.ID)
 		if err != nil {
+			// 绝不能吞掉配置解析错误。ehentai 这类源 loadEp 只返回页码，
+			// 真实 URL 由 onImageLoad 现查；解析失败时若退回空配置，
+			// 下载器就会把页码 "109" 当 URL 请求（unsupported protocol scheme）。
+			// 返回错误让当前页重试，下一轮重新解析。
+			return nil, fmt.Errorf("image config for page %q: %w", imgURL, err)
+		}
+		if c == nil {
 			c = &ImageConfig{}
 		}
 		cfg = c
@@ -690,6 +696,9 @@ func (d *Downloader) fetchWithConfig(detail *model.ComicDetail, ch model.Chapter
 		}
 		headers = cfg.Headers
 	}
+	if !isHTTPImageURL(url) {
+		return nil, fmt.Errorf("image fetch: page %q resolved to unusable url %q (source returned no resolvable url)", imgURL, url)
+	}
 	data, err := d.fetchImage(url, headers)
 	if err != nil {
 		return nil, err
@@ -703,6 +712,11 @@ func (d *Downloader) fetchWithConfig(detail *model.ComicDetail, ch model.Chapter
 		}
 	}
 	return data, nil
+}
+
+// isHTTPImageURL 判断解析后的图片地址是否是可请求的绝对 HTTP(S) URL。
+func isHTTPImageURL(u string) bool {
+	return strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")
 }
 
 func (d *Downloader) fetchImage(url string, headers map[string]string) ([]byte, error) {

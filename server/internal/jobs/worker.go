@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -219,56 +221,83 @@ func isAuthError(msg string) bool {
 // 只纳入网络/上游临时故障。像 invalid url、Custom domain is not set、
 // 登录失效这类是配置问题，重试不会改变结果，重排只会占住 worker。
 func isRetriableError(msg string) bool {
+	lower := strings.ToLower(msg)
 	permanent := []string{
 		"invalid url:",
-		"Custom domain is not set",
-		"Selected domain is unavailable",
-		"Setting not found",
-		"js rejected: TypeError",
+		"custom domain is not set",
+		"selected domain is unavailable",
+		"setting not found",
+		"js rejected: typeerror",
 		"invalid login",
-		"Not logged in",
 		"not logged in",
 		"login required",
 		"unauthorized",
-		"401",
-		"403",
-		"status 404", "status 403", "status 401", "status 410",
-		// 需要登录才能看的页面：exhentai 的 302 就是这种情况。
-		// 重试一万次也还是需要 Cookie，必须由客户端同步登录态来解决。
-		"Invalid status code: 302",
-		"Invalid status code: 404",
-		"Invalid Status Code 302",
-		"Invalid Status Code 404",
 		"stopped after 10 redirects",
 		"may not have permission",
-		"You may not have permission",
+		"you may not have permission",
 	}
 	for _, p := range permanent {
-		if strings.Contains(msg, p) {
+		if strings.Contains(lower, p) {
 			return false
 		}
 	}
+	// 状态码必须带 HTTP 上下文才被识别。裸子串 "401"/"403" 会被失败页
+	// 索引列表误伤（真实事故：#639 的页列表里恰好有 401、403 两个页码，
+	// 任务因此被误判为永久失败，284 页断点白费）。
+	if code := httpStatusCodeFromMessage(msg); code >= 300 {
+		return statusCodeIsTransient(code)
+	}
 	retriable := []string{
-		"timeout", "i/o timeout", "EOF", "connection reset",
-		"429", "408", "425", "500", "502", "503", "504",
-		"no such host", "TLS handshake",
+		"timeout", "i/o timeout", "eof", "connection reset",
+		"no such host", "tls handshake",
 		"connection refused", "broken pipe", "temporary failure",
-		"empty body", "unexpected EOF", "context deadline",
-		"image fetch: status 5", "image fetch: status 429",
+		"empty body", "unexpected eof", "context deadline",
 		// 上游限流/维护时会返回 HTML 错误页，源里的 JSON.parse 于是报
 		// "invalid character '<' looking for beginning of value"。
 		// 这属于临时故障，等一下往往就好了。
 		"invalid character '<'",
-		"Unexpected token <",
+		"unexpected token <",
 	}
 	for _, p := range retriable {
-		if strings.Contains(msg, p) {
+		if strings.Contains(lower, p) {
 			return true
 		}
 	}
 	// 未知错误按临时故障处理：退避重试有上限且不会打满 worker。
 	// 确定性错误（配置缺失、登录失效、404 等）已在上面的 permanent 列表拦截。
 	return true
+}
+
+// httpStatusPattern 匹配带上下文的 HTTP 状态码：
+//
+//	status 404 / status: 401 / Invalid status code: 503 / Status Code 302 / HTTP/1.1 502 / HTTP 429
+var httpStatusPattern = regexp.MustCompile(`(?i)(?:status(?:\s+code)?[\s:：]*|http(?:/\d(?:\.\d)?)?\s+)(\d{3})\b`)
+
+// httpStatusReasonPattern 匹配 "404 Not Found" 这类不带 status 前缀的写法。
+var httpStatusReasonPattern = regexp.MustCompile(`(?i)\b(\d{3})\s+(?:bad request|unauthorized|forbidden|not found|gone|too many requests|internal server error|bad gateway|service unavailable|gateway timeout)\b`)
+
+// httpStatusCodeFromMessage 提取错误信息里第一个带上下文的 HTTP 状态码；没有则返回 0。
+func httpStatusCodeFromMessage(msg string) int {
+	for _, re := range []*regexp.Regexp{httpStatusPattern, httpStatusReasonPattern} {
+		m := re.FindStringSubmatch(msg)
+		if m == nil {
+			continue
+		}
+		if code, err := strconv.Atoi(m[1]); err == nil && code >= 100 && code <= 599 {
+			return code
+		}
+	}
+	return 0
+}
+
+// statusCodeIsTransient 判断 HTTP 状态码是否值得重试：
+// 408/425/429 与全部 5xx（含 ehentai 的 509、Cloudflare 52x）视为临时故障；
+// 3xx（源的登录墙/异常重定向）与其余 4xx 视为确定性失败。
+func statusCodeIsTransient(code int) bool {
+	if code == 408 || code == 425 || code == 429 {
+		return true
+	}
+	return code >= 500 && code <= 599
 }
 
 // Enqueue 为一个漫画排队下载，带去重。
