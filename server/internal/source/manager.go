@@ -2,6 +2,7 @@
 package source
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -532,6 +533,81 @@ func (m *Manager) runInit(h *jshost.Host) error {
 // 刷新失败不能永久放弃：早先这里用 domainHealed 一次性置位，
 // 首次启动时代理还没起来 / 发布页抖一下，这个源就再也不重试了，
 // 用户点"重试"也照样失败。改成带冷却的重试，并缓存成功结果。
+// proxyMainDomains 是「启用出口代理后可以直接用主站」的源。
+//
+// wnacg.js 这类源把线路切换（发布页 → 镜像数组 → domainSelection）做进了
+// 脚本，是为直连手机端应对站点封锁/DNS 污染准备的。NAS 已经配了出口代理时
+// 这些镜像逻辑大可不必：直接请求主站更稳，也不受发布页改版、镜像站下线影响。
+//
+// 只在确认主站可达时采用；不可达就回退到原有的发布页镜像逻辑。
+var proxyMainDomains = map[string]string{
+	"wnacg": "www.wnacg.com",
+}
+
+// proxyConfigured 报告是否配置了出口代理（语义与 jshost.ProxyConfig 一致）。
+func proxyConfigured(pc jshost.ProxyConfig) bool {
+	raw := strings.TrimSpace(pc.Raw)
+	if raw == "" || strings.EqualFold(raw, "none") || strings.EqualFold(raw, "direct") {
+		return false
+	}
+	if strings.EqualFold(raw, "env") {
+		for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
+			if strings.TrimSpace(os.Getenv(k)) != "" {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// proxyMainDomain 返回代理模式下该源应直接使用的主站域名，没有则返回空串。
+func (m *Manager) proxyMainDomain(key string) string {
+	if !proxyConfigured(m.opts.Proxy) {
+		return ""
+	}
+	return proxyMainDomains[key]
+}
+
+// mainDomainReachable 用一次轻量 GET 探测主站是否可达（走配置的代理）。
+func (m *Manager) mainDomainReachable(domain string) bool {
+	client := jshost.DefaultClientWithProxy(m.opts.Proxy)
+	req, err := http.NewRequest(http.MethodGet, "https://"+domain+"/", nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "+
+		"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	resp, err := client.Do(req.WithContext(ctx))
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
+	_ = resp.Body.Close()
+	return resp.StatusCode >= 200 && resp.StatusCode < 400
+}
+
+// applyMainDomain 把单元素主站数组注入 JS 环境，并把选择落回第 1 个。
+func (m *Manager) applyMainDomain(h *jshost.Host, key, domain string) {
+	domains := []string{domain}
+	m.injectDomains(h, domains)
+	// wnacg 的 baseUrl 按 domainSelection（1 起）取数组下标；注入单元素后
+	// 不同步修正选择会抛 "Selected domain is unavailable"。
+	m.clampDomainSelection(key)
+	m.mu.Lock()
+	if m.domainTried == nil {
+		m.domainTried = map[string]domainHealState{}
+	}
+	m.domainTried[key] = domainHealState{ok: true, at: time.Now(), domains: domains}
+	m.mu.Unlock()
+	m.logf("info", "domain heal", fmt.Sprintf("%s: proxy main domain %s", key, domain))
+}
+
+// mainDomainProbe 可被测试替换，避免单测发真实网络请求。
+var mainDomainProbe = func(m *Manager, domain string) bool { return m.mainDomainReachable(domain) }
+
 func (m *Manager) ensureDomains(h *jshost.Host, key string) {
 	m.mu.RLock()
 	last := m.domainTried[key]
@@ -544,6 +620,12 @@ func (m *Manager) ensureDomains(h *jshost.Host, key string) {
 	if !last.ok && time.Since(last.at) < domainRetryCooldown {
 		// 冷却期内直接复用上次数出来的域名（可能为空），不重复打发布页
 		m.applyCachedDomains(h, key)
+		return
+	}
+
+	// 有代理时先用主站，绕过脚本里的镜像/发布页选择逻辑；主站不可达才回退。
+	if dom := m.proxyMainDomain(key); dom != "" && mainDomainProbe(m, dom) {
+		m.applyMainDomain(h, key, dom)
 		return
 	}
 
