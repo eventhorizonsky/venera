@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -712,29 +711,9 @@ func (m *Manager) fetchPublishDomains(entry string) ([]string, error) {
 		return nil, err
 	}
 
-	// 只做最朴素的 href 提取，和源脚本用 HtmlDocument 取 a[href] 等价。
-	// 排除发布页自身与统计域名。
-	re := regexp.MustCompile(`https?://([^/"'\s<>]+)`)
-	seen := map[string]bool{}
-	var out []string
-	for _, match := range re.FindAllStringSubmatch(string(body), -1) {
-		host := match[1]
-		if !strings.Contains(host, ".") {
-			continue
-		}
-		low := strings.ToLower(host)
-		if strings.Contains(low, "wn01.link") ||
-			strings.Contains(low, "google") ||
-			strings.Contains(low, "cloudflare") ||
-			strings.Contains(low, "cdn-cgi") {
-			continue
-		}
-		if seen[host] {
-			continue
-		}
-		seen[host] = true
-		out = append(out, host)
-	}
+	// 发布页有新旧两种格式（新版把线路表内嵌成 sites 数组，并混有发布页
+	// 自身 / Telegram / APK 下载站等链接），按结构提取并过滤，见 publish.go。
+	out := extractPublishDomains(string(body))
 	if len(out) == 0 {
 		return nil, fmt.Errorf("no domain found on publish page")
 	}
@@ -844,7 +823,6 @@ func (m *Manager) clampDomainSelection(key string) {
 	m.logf("info", "clamp domain", key+": domainSelection -> 1（原选择超出域名数量）")
 }
 
-
 // ---------- 源方法封装 ----------
 
 // LoadDetail 调用 comic.loadInfo(id)。
@@ -910,8 +888,8 @@ func (m *Manager) LoadDetail(key, comicID string) (*model.ComicDetail, error) {
 			Uploader    string `json:"uploader"`
 			// tags 在不同源里既可能是 map[string][]string，也可能是
 			// map[string]string 或扁平数组，这里用 RawMessage 兼容。
-			Tags    json.RawMessage `json:"tags"`
-			MaxPage *int            `json:"maxPage"`
+			Tags     json.RawMessage `json:"tags"`
+			MaxPage  *int            `json:"maxPage"`
 			Chapters []struct {
 				ID    string `json:"id"`
 				Title string `json:"title"`
